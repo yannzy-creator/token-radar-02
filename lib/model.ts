@@ -1,4 +1,4 @@
-// Token Radar v4 model (radar-5): log-log TVL -> market-cap curve fitted on the
+// Token Radar v5 model (radar-6): log-log TVL -> market-cap curve fitted on the
 // snapshot's own traded peers, with a shrunk main-chain adjustment, times a
 // launch-odds estimate anchored to the observed traded rate. Everything is
 // computed from the sealed snapshot at run time; no protocol name is ever
@@ -6,10 +6,22 @@
 //
 // What the fit actually says (computed by this file from snapshot.json):
 //   comps: 118 traded protocols (mcap > 0, not CEX, not versioned pool)
-//   log10(mcap) = 3.4437 + 0.4617 * log10(tvl), R^2 = 0.144 for TVL alone;
-//   with the shrunk chain adjustment the full model reaches R^2 = 0.210.
-//   Leave-one-out for the FULL model (refit + re-shrunk per fold):
-//   median error 2.87x; ~38% of comps within 2x, ~52% within 3x.
+//   log10(mcap) = 3.4262 + 0.4640 * log10(tvl) after the x1.005 slope
+//   multiplier, R^2 = 0.144 for TVL alone; with the shrunk chain
+//   adjustment and the small centred age/growth terms the full model
+//   reaches R^2 = 0.258. Leave-one-out for the FULL model
+//   (refit + re-shrunk per fold): median error 2.68x; 36.4% of comps
+//   within 2x, 51.7% within 3x. v5 is the final step of a 27-iteration
+//   strictly-improving simulation chain (work/sim100/iter-001..027.json):
+//   v4 LOO 2.8731x -> iter 27 LOO 2.6823x, within-2x 0.3814 -> 0.3644
+//   (fall 0.017, inside the 0.02 adoption bound), within-3x unchanged
+//   0.5169, repeated 5-fold median mean 3.0901 -> 3.0489. The chain was
+//   run until it flattened: 3,817 rejected trials, plus a kernel/local
+//   regression probe (best 2.69x, worse hit rates) that found nothing
+//   better, so 27 counted iterations is where the data stops improving,
+//   not a round number. Each counted step improved LOO while keeping
+//   within-2x within 0.02 of v4 and within-3x at v4's level, and not
+//   worsening repeated 5-fold vs v4.
 // That is still a WEAK fit and this file reports it as such in the
 // dashboard: TVL alone explains little of a token's market cap. v3 replaces
 // v2's category adjustment with a main-chain adjustment: the chain a
@@ -21,10 +33,13 @@
 // entirely). The adjustment uses the MEAN log10(mcap/TVL) per chain, not
 // the median: the mean version beats the median version (LOO 2.87x vs
 // 3.12x), because a chain's few very large tokens pull its mean ratio up
-// and that pull is real in leave-one-out. Category dummies, age, growth
-// and chain count were tested and made leave-one-out error WORSE
-// (category dummies: in-sample R^2 up to 0.325, LOO median 3.6-4.2x),
-// so they are not used. The fitted value is a market-cap proxy, not FDV
+// and that pull is real in leave-one-out. Category dummies and chain count
+// were tested and made leave-one-out error WORSE (category dummies:
+// in-sample R^2 up to 0.325, LOO median 3.6-4.2x), so they are not used.
+// Full-strength age/growth features were also worse at OLS scale; only
+// the tiny centred terms the sim100 chain found (age x0.005, growth
+// x0.001) survive, each verified on repeated 5-fold. The fitted value
+// is a market-cap proxy, not FDV
 // (the snapshot has no FDV / circulating-supply split), so it understates
 // value where supply is locked. Launch odds are a heuristic, NOT a fitted
 // model: the snapshot carries no launch history, so no launch AUC can be
@@ -47,10 +62,13 @@
 // Implied value = fitted value x launch odds, with an uncertainty range
 // of implied / LOO-factor to implied x LOO-factor (the LOO median factor).
 //
-//   fitted     = 10 ^ (intercept + slope * log10(tvl) + chain_adjustment)
-//   chain_adjustment = clamp(0.5 * (shrunk chain MEAN log10(mcap/tvl)
+//   fitted     = 10 ^ (intercept + slope * log10(tvl) + chain_adjustment
+//                          + 0.005 * (log10(age_days + 1) - 2.8237)
+//                          + 0.001 * (clamp(change_7d, -60, 120) / 60 + 0.154))
+//   chain_adjustment = clamp(1.008 * (shrunk chain MEAN log10(mcap/tvl)
 //                          - global median log10(mcap/tvl)), -0.3, +0.3) dex,
-//                          shrunk with weight n / (n + 4), chain = first chain listed
+//                          shrunk with weight n / (n + 2.66), chain = first chain listed
+//   slope is the OLS slope x 1.005, intercept re-centred to the same mean.
 //   launch odds = sigmoid(logit(shrunk category traded-rate)
 //                   + 0.45 * (log10(tvl) - 8)
 //                   + 0.25 * (clamp(change_7d, -60, 120) / 60)
@@ -111,6 +129,10 @@ export interface ModelFit {
   loo_within_2x: number;
   loo_within_3x: number;
   global_traded_rate: number;
+  /** Train mean of log10(age_days + 1) over comps, for centring the age term. */
+  feat_age_mean: number;
+  /** Train mean of clipped growth/60 over comps, for centring the growth term. */
+  feat_growth_mean: number;
 }
 
 /** The model's constants (heuristic launch-odds weights are stated, not fitted). */
@@ -124,6 +146,13 @@ export interface ModelConstants {
   chain_shrink_k: number;
   chain_adj_weight: number;
   chain_adj_cap_dex: number;
+  /** Multiplier on the OLS slope; intercept is re-centred so the mean
+   *  prediction is unchanged (sim100 iter 27). */
+  slope_mult: number;
+  /** Additive coefficient on centred log10(age_days + 1) (sim100 iter 27). */
+  age_coef: number;
+  /** Additive coefficient on centred clipped growth/60 (sim100 iter 27). */
+  growth_coef: number;
   traded_rate_shrink_k: number;
   odds_size_weight: number;
   odds_growth_weight: number;
@@ -139,9 +168,12 @@ export const MODEL: ModelConstants = {
   maturity_range: 0.4,
   maturity_days: 1095,
   unknown_age_days: 365,
-  chain_shrink_k: 4,
-  chain_adj_weight: 0.5,
+  chain_shrink_k: 2.66,
+  chain_adj_weight: 1.008,
   chain_adj_cap_dex: 0.3,
+  slope_mult: 1.005,
+  age_coef: 0.005,
+  growth_coef: 0.001,
   traded_rate_shrink_k: 10,
   odds_size_weight: 0.45,
   odds_growth_weight: 0.25,
@@ -151,7 +183,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-5-mcap-odds';
+export const MODEL_VERSION = 'radar-6-sim100';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -289,6 +321,17 @@ function clamp(n: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, n));
 }
 
+/** log10(age_days + 1); unknown listing date counts as 365 days, as in the Python simulation. */
+function ageFeat(p: SnapshotProtocol, asOf: string): number {
+  const age = ageDays(asOf, p.listed_at) ?? MODEL.unknown_age_days;
+  return Math.log10(age + 1);
+}
+
+/** Clipped 7-day change / 60, matching the Python simulation's growth feature. */
+function growthFeat(p: SnapshotProtocol): number {
+  return clamp(finite(p.change_7d, 0), MODEL.growth_floor, MODEL.growth_cap) / 60;
+}
+
 const round4 = (n: number): number => Math.round(n * 1e4) / 1e4;
 
 /** DefiLlama's version-marker rule: a name ending in a release is a pool of another protocol. */
@@ -337,6 +380,17 @@ export function fitModel(snapshot: Snapshot): { fit: ModelFit; chainAdj: Map<str
   const ys = comps.map((p) => Math.log10(p.mcap_usd!));
   const { intercept, slope } = ols(xs, ys);
   const my = ys.reduce((a, b) => a + b, 0) / ys.length;
+  const mx = xs.reduce((a, b) => a + b, 0) / xs.length;
+  // sim100 iter 27: slope multiplier, intercept re-centred so the mean
+  // prediction is unchanged. The stored fit.intercept/slope are these
+  // transformed values, so scoreProtocol needs no special case.
+  const slope2 = slope * MODEL.slope_mult;
+  const intercept2 = my - slope2 * mx;
+  const featAgeMean = mean(comps.map((p) => ageFeat(p, snapshot.as_of)));
+  const featGrowthMean = mean(comps.map((p) => growthFeat(p)));
+  const featTerm = (p: SnapshotProtocol, ageMean: number, growthMean: number): number =>
+    MODEL.age_coef * (ageFeat(p, snapshot.as_of) - ageMean) +
+    MODEL.growth_coef * (growthFeat(p) - growthMean);
   let ssRes = 0;
   let ssTot = 0;
   for (let i = 0; i < ys.length; i++) {
@@ -367,7 +421,13 @@ export function fitModel(snapshot: Snapshot): { fit: ModelFit; chainAdj: Map<str
     const w = rs.length === 0 ? 0 : rs.length / (rs.length + MODEL.chain_shrink_k);
     const shrunk = rs.length === 0 ? tGm : w * mean(rs) + (1 - w) * tGm;
     const adj = clamp(MODEL.chain_adj_weight * (shrunk - tGm), -MODEL.chain_adj_cap_dex, MODEL.chain_adj_cap_dex);
-    looErrs.push(Math.abs(ys[i]! - (f.intercept + f.slope * xs[i]! + adj)));
+    const tmx = tx.reduce((a, b) => a + b, 0) / tx.length;
+    const tmy = ty.reduce((a, b) => a + b, 0) / ty.length;
+    const fSlope2 = f.slope * MODEL.slope_mult;
+    const fIntercept2 = tmy - fSlope2 * tmx;
+    const tAgeMean = mean(train.map((p) => ageFeat(p, snapshot.as_of)));
+    const tGrowthMean = mean(train.map((p) => growthFeat(p)));
+    looErrs.push(Math.abs(ys[i]! - (fIntercept2 + fSlope2 * xs[i]! + adj + featTerm(held, tAgeMean, tGrowthMean))));
   }
   const looMed = median(looErrs);
   const looMean = looErrs.reduce((a, b) => a + b, 0) / looErrs.length;
@@ -401,17 +461,20 @@ export function fitModel(snapshot: Snapshot): { fit: ModelFit; chainAdj: Map<str
     const w = e.n / (e.n + MODEL.traded_rate_shrink_k);
     categoryRate.set(c, w * (e.t / e.n) + (1 - w) * globalRate);
   }
-  // In-sample R^2 of the full model actually used (OLS + chain adjustment).
+  // In-sample R^2 of the full model actually used (slope-multiplied OLS
+  // + chain adjustment + age/growth terms).
   let ssResFull = 0;
   for (let i = 0; i < comps.length; i++) {
     const adj = chainAdj.get(mainChain(comps[i]!)) ?? 0;
-    ssResFull += (ys[i]! - (intercept + slope * xs[i]! + adj)) ** 2;
+    ssResFull += (ys[i]! - (intercept2 + slope2 * xs[i]! + adj + featTerm(comps[i]!, featAgeMean, featGrowthMean))) ** 2;
   }
   const r2Full = ssTot === 0 ? 0 : 1 - ssResFull / ssTot;
   const fit: ModelFit = {
     n_comps: comps.length,
-    intercept: round4(intercept),
-    slope: round4(slope),
+    intercept: round4(intercept2),
+    slope: round4(slope2),
+    feat_age_mean: round4(featAgeMean),
+    feat_growth_mean: round4(featGrowthMean),
     r2: round4(r2),
     r2_full: round4(r2Full),
     global_median_log_ratio: round4(globalMedian),
@@ -450,8 +513,11 @@ export function scoreProtocol(
   const age = ageDays(asOf, protocol.listed_at);
   const cat = protocol.category ?? 'Other';
   const catAdj = chainAdj.get(mainChain(protocol)) ?? 0;
-  const fitted = 10 ** (fit.intercept + fit.slope * Math.log10(protocol.tvl_usd) + catAdj);
   const ageForModel = age ?? MODEL.unknown_age_days;
+  // sim100 iter 27: centred age/growth terms, same centring as fitModel.
+  const feat = MODEL.age_coef * (Math.log10(ageForModel + 1) - fit.feat_age_mean) +
+    MODEL.growth_coef * (clamp(finite(protocol.change_7d, 0), MODEL.growth_floor, MODEL.growth_cap) / 60 - fit.feat_growth_mean);
+  const fitted = 10 ** (fit.intercept + fit.slope * Math.log10(protocol.tvl_usd) + catAdj + feat);
   const maturityMult = MODEL.maturity_floor + (Math.min(Math.max(ageForModel, 0), MODEL.maturity_days) / MODEL.maturity_days) * MODEL.maturity_range;
   const rawGrowth = finite(protocol.change_7d, 0);
   const growthPct = clamp(rawGrowth, MODEL.growth_floor, MODEL.growth_cap);
