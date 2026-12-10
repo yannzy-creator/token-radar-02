@@ -1,4 +1,4 @@
-// Token Radar v3 model (radar-4): log-log TVL -> market-cap curve fitted on the
+// Token Radar v4 model (radar-5): log-log TVL -> market-cap curve fitted on the
 // snapshot's own traded peers, with a shrunk main-chain adjustment, times a
 // launch-odds estimate anchored to the observed traded rate. Everything is
 // computed from the sealed snapshot at run time; no protocol name is ever
