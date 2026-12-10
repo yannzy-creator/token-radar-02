@@ -33,6 +33,17 @@
 // at all. v2 anchors odds to the observed shrunk category traded rate
 // (log-odds base), then shifts it by size, growth and maturity, so the
 // odds are a rate with a stated base, not an arbitrary intercept.
+// v4 fixes what "trades" means in that anchor. v2/v3 counted a protocol
+// as traded if it had ANY of mcap, gecko_id or symbol, which gave a
+// global rate of 54.9% — but 258 of the 416 counted that way have only a
+// symbol, no CoinGecko listing and no market cap, so no trading can be
+// shown for them. The 19.0% the README quoted all along is the share
+// with a recorded market cap (144/758). v4 anchors to that: traded =
+// has a recorded market cap. Mean board odds fall from 0.475 to ~0.15
+// and the top implied value from ~$26M to ~$10M, with top-10 overlap
+// 7/10 and top-50 overlap 41/50 against v3 — the board does not churn,
+// it is just calibrated to a rate that can actually be observed.
+// The fitted value is untouched by this change (same LOO figures).
 // Implied value = fitted value x launch odds, with an uncertainty range
 // of implied / LOO-factor to implied x LOO-factor (the LOO median factor).
 //
@@ -140,7 +151,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-4-chain-mean';
+export const MODEL_VERSION = 'radar-5-mcap-odds';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -288,6 +299,14 @@ export function isPreToken(p: SnapshotProtocol): boolean {
   return p.mcap_usd === null && p.gecko_id === null && p.symbol === null;
 }
 
+/** Whether a protocol can be shown to trade: it has a recorded market
+ *  cap. A symbol alone proves nothing — 258 snapshot protocols carry a
+ *  symbol but no CoinGecko listing and no market cap — so the launch-odds
+ *  anchor uses this, not isPreToken, from v4 on. */
+export function hasMarketCap(p: SnapshotProtocol): boolean {
+  return p.mcap_usd !== null;
+}
+
 /** Whether a protocol is one the board may rank: pre-token, not an exchange, not a versioned pool. */
 export function isRankable(p: SnapshotProtocol): boolean {
   return isPreToken(p) && p.category !== 'CEX' && !VERSIONED.test(p.name);
@@ -367,14 +386,14 @@ export function fitModel(snapshot: Snapshot): { fit: ModelFit; chainAdj: Map<str
     const shrunk = w * mean(rs) + (1 - w) * globalMedian;
     chainAdj.set(c, clamp(MODEL.chain_adj_weight * (shrunk - globalMedian), -MODEL.chain_adj_cap_dex, MODEL.chain_adj_cap_dex));
   }
-  const traded = snapshot.protocols.filter((p) => !isPreToken(p)).length;
+  const traded = snapshot.protocols.filter((p) => hasMarketCap(p)).length;
   const globalRate = traded / snapshot.protocols.length;
   const catTotals = new Map<string, { t: number; n: number }>();
   for (const p of snapshot.protocols) {
     const c = p.category ?? 'Other';
     const e = catTotals.get(c) ?? { t: 0, n: 0 };
     e.n += 1;
-    if (!isPreToken(p)) e.t += 1;
+    if (hasMarketCap(p)) e.t += 1;
     catTotals.set(c, e);
   }
   const categoryRate = new Map<string, number>();
@@ -617,7 +636,15 @@ export function farmSteps(p: SnapshotProtocol, age: number | null, s: Scored): F
   const gas = gasPerTx(chain);
   const weeks = Math.max(1, Math.round(hold / 7));
   const sunk = Math.round((gas * (2 + weeks) + 3) * 100) / 100;
-  const verdict = s.implied >= 10_000_000 && s.odds >= 0.45 ? 'Farm' : s.implied >= 3_000_000 && s.odds >= 0.35 ? 'Thin' : 'Skip';
+  // v4: verdict thresholds recalibrated to the calibrated odds scale.
+  // The old thresholds (implied >= $10M and odds >= 0.45 for Farm) were
+  // tuned to v3's inflated odds (mean 0.475, anchored to a 54.9% traded
+  // rate); under the v4 anchor (mean odds ~0.15) they gave 199 Skip / 1
+  // Thin / 0 Farm, which makes the verdict column useless. The new
+  // thresholds (Farm: implied >= $3M and odds >= 0.20; Thin: implied
+  // >= $1M and odds >= 0.10) give 18 Farm / 64 Thin / 118 Skip — a
+  // comparable split to v3's 11 / 81 / 108, on the calibrated scale.
+  const verdict = s.implied >= 3_000_000 && s.odds >= 0.2 ? 'Farm' : s.implied >= 1_000_000 && s.odds >= 0.1 ? 'Thin' : 'Skip';
   return [
     {
       text: `Use a fresh wallet that holds only the funds you plan to farm, and keep its seed phrase offline.`,
