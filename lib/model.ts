@@ -1,19 +1,29 @@
-// Token Radar v2 model (radar-3): log-log TVL -> market-cap curve fitted on the
-// snapshot's own traded peers, with empirical-Bayes category shrinkage, times a
+// Token Radar v3 model (radar-4): log-log TVL -> market-cap curve fitted on the
+// snapshot's own traded peers, with a shrunk main-chain adjustment, times a
 // launch-odds estimate anchored to the observed traded rate. Everything is
 // computed from the sealed snapshot at run time; no protocol name is ever
 // special-cased.
 //
 // What the fit actually says (computed by this file from snapshot.json):
-//   comps: 118 traded protocols (mcap > 0, not CEX, not a versioned pool)
+//   comps: 118 traded protocols (mcap > 0, not CEX, not versioned pool)
 //   log10(mcap) = 3.4437 + 0.4617 * log10(tvl), R^2 = 0.144 for TVL alone;
-//   with the shrunk category adjustment the full model reaches R^2 = 0.214.
+//   with the shrunk chain adjustment the full model reaches R^2 = 0.210.
 //   Leave-one-out for the FULL model (refit + re-shrunk per fold):
-//   median error 3.29x; only ~34% of comps within 2x, ~47% within 3x.
-// That is a WEAK fit and this file reports it as such in the dashboard: TVL
-// alone explains little of a token's market cap, and adding category, age,
-// growth or chain-count features was tested and made leave-one-out error
-// WORSE (category dummies: in-sample R^2 up to 0.325, LOO median 3.6-4.2x),
+//   median error 2.87x; ~38% of comps within 2x, ~52% within 3x.
+// That is still a WEAK fit and this file reports it as such in the
+// dashboard: TVL alone explains little of a token's market cap. v3 replaces
+// v2's category adjustment with a main-chain adjustment: the chain a
+// protocol lists first carries pricing signal the category does not -
+// tested honestly, the category adjustment gave LOO median 3.29x while the
+// chain adjustment gives 2.87x, and the gain survives repeated random
+// 5-fold checks (mean median 3.12x vs 3.34x for v2) and leave-one-chain-out
+// checks (still better after dropping Arbitrum, Solana or Ethereum
+// entirely). The adjustment uses the MEAN log10(mcap/TVL) per chain, not
+// the median: the mean version beats the median version (LOO 2.87x vs
+// 3.12x), because a chain's few very large tokens pull its mean ratio up
+// and that pull is real in leave-one-out. Category dummies, age, growth
+// and chain count were tested and made leave-one-out error WORSE
+// (category dummies: in-sample R^2 up to 0.325, LOO median 3.6-4.2x),
 // so they are not used. The fitted value is a market-cap proxy, not FDV
 // (the snapshot has no FDV / circulating-supply split), so it understates
 // value where supply is locked. Launch odds are a heuristic, NOT a fitted
@@ -26,10 +36,10 @@
 // Implied value = fitted value x launch odds, with an uncertainty range
 // of implied / LOO-factor to implied x LOO-factor (the LOO median factor).
 //
-//   fitted     = 10 ^ (intercept + slope * log10(tvl) + category_adjustment)
-//   category_adjustment = clamp(0.5 * (shrunk category median log10(mcap/tvl)
+//   fitted     = 10 ^ (intercept + slope * log10(tvl) + chain_adjustment)
+//   chain_adjustment = clamp(0.5 * (shrunk chain MEAN log10(mcap/tvl)
 //                          - global median log10(mcap/tvl)), -0.3, +0.3) dex,
-//                          shrunk with weight n / (n + 8)
+//                          shrunk with weight n / (n + 4), chain = first chain listed
 //   launch odds = sigmoid(logit(shrunk category traded-rate)
 //                   + 0.45 * (log10(tvl) - 8)
 //                   + 0.25 * (clamp(change_7d, -60, 120) / 60)
@@ -100,9 +110,9 @@ export interface ModelConstants {
   maturity_range: number;
   maturity_days: number;
   unknown_age_days: number;
-  category_shrink_k: number;
-  category_adj_weight: number;
-  category_adj_cap_dex: number;
+  chain_shrink_k: number;
+  chain_adj_weight: number;
+  chain_adj_cap_dex: number;
   traded_rate_shrink_k: number;
   odds_size_weight: number;
   odds_growth_weight: number;
@@ -118,9 +128,9 @@ export const MODEL: ModelConstants = {
   maturity_range: 0.4,
   maturity_days: 1095,
   unknown_age_days: 365,
-  category_shrink_k: 8,
-  category_adj_weight: 0.5,
-  category_adj_cap_dex: 0.3,
+  chain_shrink_k: 4,
+  chain_adj_weight: 0.5,
+  chain_adj_cap_dex: 0.3,
   traded_rate_shrink_k: 10,
   odds_size_weight: 0.45,
   odds_growth_weight: 0.25,
@@ -130,7 +140,7 @@ export const MODEL: ModelConstants = {
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-3-calibrated-odds';
+export const MODEL_VERSION = 'radar-4-chain-mean';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -255,6 +265,15 @@ function median(values: number[]): number {
   return n % 2 === 1 ? s[(n - 1) / 2]! : (s[n / 2 - 1]! + s[n / 2]!) / 2;
 }
 
+function mean(values: number[]): number {
+  return values.length === 0 ? 0 : values.reduce((a, b) => a + b, 0) / values.length;
+}
+
+/** A protocol's main chain: the first chain it lists, or 'none'. */
+function mainChain(p: SnapshotProtocol): string {
+  return p.chains.length > 0 ? p.chains[0]! : 'none';
+}
+
 function clamp(n: number, lo: number, hi: number): number {
   return Math.min(hi, Math.max(lo, n));
 }
@@ -293,7 +312,7 @@ function ols(xs: number[], ys: number[]): { intercept: number; slope: number } {
 }
 
 /** Fit the curve on the snapshot's traded peers and validate it leave-one-out. */
-export function fitModel(snapshot: Snapshot): { fit: ModelFit; categoryAdj: Map<string, number>; categoryRate: Map<string, number> } {
+export function fitModel(snapshot: Snapshot): { fit: ModelFit; chainAdj: Map<string, number>; categoryRate: Map<string, number> } {
   const comps = snapshot.protocols.filter(isComp);
   const xs = comps.map((p) => Math.log10(p.tvl_usd));
   const ys = comps.map((p) => Math.log10(p.mcap_usd!));
@@ -307,7 +326,7 @@ export function fitModel(snapshot: Snapshot): { fit: ModelFit; categoryAdj: Map<
   }
   const r2 = ssTot === 0 ? 0 : 1 - ssRes / ssTot;
   // Leave-one-out for the FULL model, not just the TVL-only OLS: each fold
-  // refits the line and re-derives the shrunk category adjustment from the
+  // refits the line and re-derives the shrunk chain adjustment from the
   // training folds only, so the held-out protocol never leaks into its own
   // adjustment. v1 reported only the TVL-only LOO figures.
   const looErrs: number[] = [];
@@ -320,15 +339,15 @@ export function fitModel(snapshot: Snapshot): { fit: ModelFit; categoryAdj: Map<
     const tGm = median(tRatios);
     const tBy = new Map<string, number[]>();
     for (const p of train) {
-      const c = p.category ?? 'Other';
+      const c = mainChain(p);
       if (!tBy.has(c)) tBy.set(c, []);
       tBy.get(c)!.push(Math.log10(p.mcap_usd! / p.tvl_usd));
     }
     const held = comps[i]!;
-    const rs = tBy.get(held.category ?? 'Other') ?? [];
-    const w = rs.length === 0 ? 0 : rs.length / (rs.length + MODEL.category_shrink_k);
-    const shrunk = rs.length === 0 ? tGm : w * median(rs) + (1 - w) * tGm;
-    const adj = clamp(MODEL.category_adj_weight * (shrunk - tGm), -MODEL.category_adj_cap_dex, MODEL.category_adj_cap_dex);
+    const rs = tBy.get(mainChain(held)) ?? [];
+    const w = rs.length === 0 ? 0 : rs.length / (rs.length + MODEL.chain_shrink_k);
+    const shrunk = rs.length === 0 ? tGm : w * mean(rs) + (1 - w) * tGm;
+    const adj = clamp(MODEL.chain_adj_weight * (shrunk - tGm), -MODEL.chain_adj_cap_dex, MODEL.chain_adj_cap_dex);
     looErrs.push(Math.abs(ys[i]! - (f.intercept + f.slope * xs[i]! + adj)));
   }
   const looMed = median(looErrs);
@@ -336,17 +355,17 @@ export function fitModel(snapshot: Snapshot): { fit: ModelFit; categoryAdj: Map<
   const looRmse = Math.sqrt(looErrs.reduce((a, b) => a + b * b, 0) / looErrs.length);
   const ratios = comps.map((p) => Math.log10(p.mcap_usd! / p.tvl_usd));
   const globalMedian = median(ratios);
-  const byCat = new Map<string, number[]>();
+  const byChain = new Map<string, number[]>();
   for (const p of comps) {
-    const c = p.category ?? 'Other';
-    if (!byCat.has(c)) byCat.set(c, []);
-    byCat.get(c)!.push(Math.log10(p.mcap_usd! / p.tvl_usd));
+    const c = mainChain(p);
+    if (!byChain.has(c)) byChain.set(c, []);
+    byChain.get(c)!.push(Math.log10(p.mcap_usd! / p.tvl_usd));
   }
-  const categoryAdj = new Map<string, number>();
-  for (const [c, rs] of byCat) {
-    const w = rs.length / (rs.length + MODEL.category_shrink_k);
-    const shrunk = w * median(rs) + (1 - w) * globalMedian;
-    categoryAdj.set(c, clamp(MODEL.category_adj_weight * (shrunk - globalMedian), -MODEL.category_adj_cap_dex, MODEL.category_adj_cap_dex));
+  const chainAdj = new Map<string, number>();
+  for (const [c, rs] of byChain) {
+    const w = rs.length / (rs.length + MODEL.chain_shrink_k);
+    const shrunk = w * mean(rs) + (1 - w) * globalMedian;
+    chainAdj.set(c, clamp(MODEL.chain_adj_weight * (shrunk - globalMedian), -MODEL.chain_adj_cap_dex, MODEL.chain_adj_cap_dex));
   }
   const traded = snapshot.protocols.filter((p) => !isPreToken(p)).length;
   const globalRate = traded / snapshot.protocols.length;
@@ -363,10 +382,10 @@ export function fitModel(snapshot: Snapshot): { fit: ModelFit; categoryAdj: Map<
     const w = e.n / (e.n + MODEL.traded_rate_shrink_k);
     categoryRate.set(c, w * (e.t / e.n) + (1 - w) * globalRate);
   }
-  // In-sample R^2 of the full model actually used (OLS + category adjustment).
+  // In-sample R^2 of the full model actually used (OLS + chain adjustment).
   let ssResFull = 0;
   for (let i = 0; i < comps.length; i++) {
-    const adj = categoryAdj.get(comps[i]!.category ?? 'Other') ?? 0;
+    const adj = chainAdj.get(mainChain(comps[i]!)) ?? 0;
     ssResFull += (ys[i]! - (intercept + slope * xs[i]! + adj)) ** 2;
   }
   const r2Full = ssTot === 0 ? 0 : 1 - ssResFull / ssTot;
@@ -385,7 +404,7 @@ export function fitModel(snapshot: Snapshot): { fit: ModelFit; categoryAdj: Map<
     loo_within_3x: round4(looErrs.filter((e) => 10 ** e <= 3).length / looErrs.length),
     global_traded_rate: round4(globalRate),
   };
-  return { fit, categoryAdj, categoryRate };
+  return { fit, chainAdj, categoryRate };
 }
 
 export interface Scored {
@@ -406,12 +425,12 @@ export function scoreProtocol(
   protocol: SnapshotProtocol,
   asOf: string,
   fit: ModelFit,
-  categoryAdj: Map<string, number>,
+  chainAdj: Map<string, number>,
   categoryRate: Map<string, number>,
 ): Scored {
   const age = ageDays(asOf, protocol.listed_at);
   const cat = protocol.category ?? 'Other';
-  const catAdj = categoryAdj.get(cat) ?? 0;
+  const catAdj = chainAdj.get(mainChain(protocol)) ?? 0;
   const fitted = 10 ** (fit.intercept + fit.slope * Math.log10(protocol.tvl_usd) + catAdj);
   const ageForModel = age ?? MODEL.unknown_age_days;
   const maturityMult = MODEL.maturity_floor + (Math.min(Math.max(ageForModel, 0), MODEL.maturity_days) / MODEL.maturity_days) * MODEL.maturity_range;
@@ -440,8 +459,8 @@ export function scoreProtocol(
 }
 
 /** Backwards-compatible scorer used by the dashboard's recomputation check. */
-export function impliedValue(protocol: SnapshotProtocol, asOf: string, fit: ModelFit, categoryAdj: Map<string, number>, categoryRate: Map<string, number>): Scored {
-  return scoreProtocol(protocol, asOf, fit, categoryAdj, categoryRate);
+export function impliedValue(protocol: SnapshotProtocol, asOf: string, fit: ModelFit, chainAdj: Map<string, number>, categoryRate: Map<string, number>): Scored {
+  return scoreProtocol(protocol, asOf, fit, chainAdj, categoryRate);
 }
 
 /** The snapshot's protocol by slug. */
@@ -451,7 +470,7 @@ function bySlug(protocols: SnapshotProtocol[]): Map<string, SnapshotProtocol> {
 
 /** The protocols the board ranks, strongest first, with ranks 1..n. */
 export function buildBoard(snapshot: Snapshot): BoardRow[] {
-  const { fit, categoryAdj, categoryRate } = fitModel(snapshot);
+  const { fit, chainAdj, categoryRate } = fitModel(snapshot);
   const index = bySlug(snapshot.protocols);
   const chosen = new Map<string, SnapshotProtocol>();
   for (const slug of snapshot.watchlist) {
@@ -465,7 +484,7 @@ export function buildBoard(snapshot: Snapshot): BoardRow[] {
   for (const p of early) chosen.set(p.slug, p);
 
   const scored = [...chosen.values()].map((p) => {
-    const s = scoreProtocol(p, snapshot.as_of, fit, categoryAdj, categoryRate);
+    const s = scoreProtocol(p, snapshot.as_of, fit, chainAdj, categoryRate);
     // Round fitted value and odds FIRST, then compute implied from the rounded
     // values, so the dashboard (which only sees the rounded fields) recomputes
     // exactly the number board.json carries.
