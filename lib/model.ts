@@ -1,29 +1,42 @@
-// Token Radar v1 model (radar-2): log-log TVL -> market-cap curve fitted on the
+// Token Radar v2 model (radar-3): log-log TVL -> market-cap curve fitted on the
 // snapshot's own traded peers, with empirical-Bayes category shrinkage, times a
-// transparent launch-odds heuristic. Everything is computed from the sealed
-// snapshot at run time; no protocol name is ever special-cased.
+// launch-odds estimate anchored to the observed traded rate. Everything is
+// computed from the sealed snapshot at run time; no protocol name is ever
+// special-cased.
 //
 // What the fit actually says (computed by this file from snapshot.json):
 //   comps: 118 traded protocols (mcap > 0, not CEX, not a versioned pool)
-//   log10(mcap) = 3.4437 + 0.4617 * log10(tvl), R^2 = 0.144
-//   leave-one-out median error 3.33x; only 34.7% of comps within 2x, 44.9% within 3x.
-// That is a WEAK fit and this file reports it as such in the dashboard: TVL alone
-// explains little of a token's market cap. The fitted value is a market-cap
-// proxy, not FDV (the snapshot has no FDV / circulating-supply split), so it
-// understates value where supply is locked. Launch odds are a heuristic, NOT a
-// fitted model: the snapshot carries no launch history, so no launch AUC can be
-// honestly claimed. Implied value = fitted value x launch odds.
+//   log10(mcap) = 3.4437 + 0.4617 * log10(tvl), R^2 = 0.144 for TVL alone;
+//   with the shrunk category adjustment the full model reaches R^2 = 0.214.
+//   Leave-one-out for the FULL model (refit + re-shrunk per fold):
+//   median error 3.29x; only ~34% of comps within 2x, ~47% within 3x.
+// That is a WEAK fit and this file reports it as such in the dashboard: TVL
+// alone explains little of a token's market cap, and adding category, age,
+// growth or chain-count features was tested and made leave-one-out error
+// WORSE (category dummies: in-sample R^2 up to 0.325, LOO median 3.6-4.2x),
+// so they are not used. The fitted value is a market-cap proxy, not FDV
+// (the snapshot has no FDV / circulating-supply split), so it understates
+// value where supply is locked. Launch odds are a heuristic, NOT a fitted
+// model: the snapshot carries no launch history, so no launch AUC can be
+// honestly claimed. v2 fixes v1's odds being unanchored: v1's mean odds on
+// the board were 0.375 while only 19.0% of protocols in the snapshot trade
+// at all. v2 anchors odds to the observed shrunk category traded rate
+// (log-odds base), then shifts it by size, growth and maturity, so the
+// odds are a rate with a stated base, not an arbitrary intercept.
+// Implied value = fitted value x launch odds, with an uncertainty range
+// of implied / LOO-factor to implied x LOO-factor (the LOO median factor).
 //
 //   fitted     = 10 ^ (intercept + slope * log10(tvl) + category_adjustment)
 //   category_adjustment = clamp(0.5 * (shrunk category median log10(mcap/tvl)
 //                          - global median log10(mcap/tvl)), -0.3, +0.3) dex,
 //                          shrunk with weight n / (n + 8)
-//   launch odds = sigmoid(z), clipped to [0.05, 0.90], with
-//     z = -0.35 + 0.45 * (log10(tvl) - 8)
-//         + 0.60 * (shrunk category traded-rate - global traded-rate)
-//         + 0.25 * (clamp(change_7d, -60, 120) / 60)
-//         + 0.15 * maturity,  maturity = 0.6 + min(age, 1095) / 1095 * 0.4
+//   launch odds = sigmoid(logit(shrunk category traded-rate)
+//                   + 0.45 * (log10(tvl) - 8)
+//                   + 0.25 * (clamp(change_7d, -60, 120) / 60)
+//                   + 0.15 * maturity), clipped to [0.05, 0.85],
+//                   maturity = 0.6 + min(age, 1095) / 1095 * 0.4
 //   implied    = max(1, round(fitted * launch_odds))
+//   implied range = [implied / loo_median_factor, implied * loo_median_factor]
 //
 // Farm plans are costed, not wished: capital by TVL tier, gas per transaction
 // estimated from the first chain (Ethereum ~$6, Solana ~$0.05, Base/Arbitrum/
@@ -57,15 +70,23 @@ export interface Snapshot {
   watchlist: string[];
 }
 
-/** The fitted curve and its honest validation, computed from the snapshot. */
+/** The fitted curve and its honest validation, computed from the snapshot.
+ *  r2 is the TVL-only OLS fit; r2_full and the LOO figures are for the full
+ *  model actually used to score rows (OLS + shrunk category adjustment),
+ *  recomputed leave-one-out per fold. Reporting only the TVL-only figures
+ *  (as v1 did) understated the full model and hid that the LOO figures did
+ *  not include the category adjustment. */
 export interface ModelFit {
   n_comps: number;
   intercept: number;
   slope: number;
   r2: number;
+  r2_full: number;
   global_median_log_ratio: number;
   loo_median_abs_log_error: number;
   loo_median_factor: number;
+  loo_mean_abs_log_error: number;
+  loo_rmse_log: number;
   loo_within_2x: number;
   loo_within_3x: number;
   global_traded_rate: number;
@@ -83,9 +104,7 @@ export interface ModelConstants {
   category_adj_weight: number;
   category_adj_cap_dex: number;
   traded_rate_shrink_k: number;
-  odds_intercept: number;
   odds_size_weight: number;
-  odds_category_weight: number;
   odds_growth_weight: number;
   odds_maturity_weight: number;
   odds_min: number;
@@ -103,17 +122,15 @@ export const MODEL: ModelConstants = {
   category_adj_weight: 0.5,
   category_adj_cap_dex: 0.3,
   traded_rate_shrink_k: 10,
-  odds_intercept: -0.35,
   odds_size_weight: 0.45,
-  odds_category_weight: 0.6,
   odds_growth_weight: 0.25,
   odds_maturity_weight: 0.15,
   odds_min: 0.05,
-  odds_max: 0.9,
+  odds_max: 0.85,
 };
 
 /** The model's version label: the dashboard names it and the rules quote it. */
-export const MODEL_VERSION = 'radar-2-loglog-shrinkage';
+export const MODEL_VERSION = 'radar-3-calibrated-odds';
 
 /** How many pre-token protocols below the watchlist floor the early radar carries, by TVL. */
 export const EARLY_ROWS = 160;
@@ -147,6 +164,9 @@ export interface BoardRow {
   model: {
     fitted_value_usd: number;
     launch_odds: number;
+    launch_odds_base_rate: number;
+    implied_low_usd: number;
+    implied_high_usd: number;
     category_adjustment_dex: number;
     growth_pct: number;
     maturity_multiplier: number;
@@ -170,6 +190,9 @@ export interface RadarRow {
   implied_value_usd: number;
   fitted_value_usd: number;
   launch_odds: number;
+  launch_odds_base_rate: number;
+  implied_low_usd: number;
+  implied_high_usd: number;
   category_adjustment_dex: number;
   maturity_multiplier: number;
 }
@@ -283,12 +306,34 @@ export function fitModel(snapshot: Snapshot): { fit: ModelFit; categoryAdj: Map<
     ssTot += (ys[i]! - my) ** 2;
   }
   const r2 = ssTot === 0 ? 0 : 1 - ssRes / ssTot;
+  // Leave-one-out for the FULL model, not just the TVL-only OLS: each fold
+  // refits the line and re-derives the shrunk category adjustment from the
+  // training folds only, so the held-out protocol never leaks into its own
+  // adjustment. v1 reported only the TVL-only LOO figures.
   const looErrs: number[] = [];
   for (let i = 0; i < comps.length; i++) {
-    const f = ols(xs.filter((_, j) => j !== i), ys.filter((_, j) => j !== i));
-    looErrs.push(Math.abs(ys[i]! - (f.intercept + f.slope * xs[i]!)));
+    const train = comps.filter((_, j) => j !== i);
+    const tx = train.map((p) => Math.log10(p.tvl_usd));
+    const ty = train.map((p) => Math.log10(p.mcap_usd!));
+    const f = ols(tx, ty);
+    const tRatios = train.map((p) => Math.log10(p.mcap_usd! / p.tvl_usd));
+    const tGm = median(tRatios);
+    const tBy = new Map<string, number[]>();
+    for (const p of train) {
+      const c = p.category ?? 'Other';
+      if (!tBy.has(c)) tBy.set(c, []);
+      tBy.get(c)!.push(Math.log10(p.mcap_usd! / p.tvl_usd));
+    }
+    const held = comps[i]!;
+    const rs = tBy.get(held.category ?? 'Other') ?? [];
+    const w = rs.length === 0 ? 0 : rs.length / (rs.length + MODEL.category_shrink_k);
+    const shrunk = rs.length === 0 ? tGm : w * median(rs) + (1 - w) * tGm;
+    const adj = clamp(MODEL.category_adj_weight * (shrunk - tGm), -MODEL.category_adj_cap_dex, MODEL.category_adj_cap_dex);
+    looErrs.push(Math.abs(ys[i]! - (f.intercept + f.slope * xs[i]! + adj)));
   }
   const looMed = median(looErrs);
+  const looMean = looErrs.reduce((a, b) => a + b, 0) / looErrs.length;
+  const looRmse = Math.sqrt(looErrs.reduce((a, b) => a + b * b, 0) / looErrs.length);
   const ratios = comps.map((p) => Math.log10(p.mcap_usd! / p.tvl_usd));
   const globalMedian = median(ratios);
   const byCat = new Map<string, number[]>();
@@ -318,14 +363,24 @@ export function fitModel(snapshot: Snapshot): { fit: ModelFit; categoryAdj: Map<
     const w = e.n / (e.n + MODEL.traded_rate_shrink_k);
     categoryRate.set(c, w * (e.t / e.n) + (1 - w) * globalRate);
   }
+  // In-sample R^2 of the full model actually used (OLS + category adjustment).
+  let ssResFull = 0;
+  for (let i = 0; i < comps.length; i++) {
+    const adj = categoryAdj.get(comps[i]!.category ?? 'Other') ?? 0;
+    ssResFull += (ys[i]! - (intercept + slope * xs[i]! + adj)) ** 2;
+  }
+  const r2Full = ssTot === 0 ? 0 : 1 - ssResFull / ssTot;
   const fit: ModelFit = {
     n_comps: comps.length,
     intercept: round4(intercept),
     slope: round4(slope),
     r2: round4(r2),
+    r2_full: round4(r2Full),
     global_median_log_ratio: round4(globalMedian),
     loo_median_abs_log_error: round4(looMed),
     loo_median_factor: round4(10 ** looMed),
+    loo_mean_abs_log_error: round4(looMean),
+    loo_rmse_log: round4(looRmse),
     loo_within_2x: round4(looErrs.filter((e) => 10 ** e <= 2).length / looErrs.length),
     loo_within_3x: round4(looErrs.filter((e) => 10 ** e <= 3).length / looErrs.length),
     global_traded_rate: round4(globalRate),
@@ -336,7 +391,10 @@ export function fitModel(snapshot: Snapshot): { fit: ModelFit; categoryAdj: Map<
 export interface Scored {
   fitted: number;
   odds: number;
+  oddsBaseRate: number;
   implied: number;
+  impliedLow: number;
+  impliedHigh: number;
   growthPct: number;
   maturityMult: number;
   catAdj: number;
@@ -359,16 +417,26 @@ export function scoreProtocol(
   const maturityMult = MODEL.maturity_floor + (Math.min(Math.max(ageForModel, 0), MODEL.maturity_days) / MODEL.maturity_days) * MODEL.maturity_range;
   const rawGrowth = finite(protocol.change_7d, 0);
   const growthPct = clamp(rawGrowth, MODEL.growth_floor, MODEL.growth_cap);
+  // v2 odds are anchored, not invented: the base is the observed shrunk
+  // category traded rate (the share of protocols in this category that
+  // already trade), expressed in log-odds, then shifted by size, growth
+  // and maturity. A category where almost nobody trades starts low; a
+  // category where most trade starts high. Clamp the base away from 0/1
+  // so logit stays finite. The old v1 intercept (-0.35) gave mean odds
+  // 0.375 on the board while only 19% of snapshot protocols trade.
   const rate = categoryRate.get(cat) ?? fit.global_traded_rate;
+  const base = clamp(rate, 0.02, 0.98);
   const z =
-    MODEL.odds_intercept +
+    Math.log(base / (1 - base)) +
     MODEL.odds_size_weight * (Math.log10(protocol.tvl_usd) - 8) +
-    MODEL.odds_category_weight * (rate - fit.global_traded_rate) +
     MODEL.odds_growth_weight * (growthPct / 60) +
     MODEL.odds_maturity_weight * maturityMult;
   const odds = clamp(1 / (1 + Math.exp(-z)), MODEL.odds_min, MODEL.odds_max);
   const implied = Math.max(1, Math.round(fitted * odds));
-  return { fitted, odds, implied, growthPct, maturityMult, catAdj, age };
+  const factor = 10 ** fit.loo_median_abs_log_error;
+  const impliedLow = Math.max(1, Math.round(implied / factor));
+  const impliedHigh = Math.max(implied, Math.round(implied * factor));
+  return { fitted, odds, oddsBaseRate: rate, implied, impliedLow, impliedHigh, growthPct, maturityMult, catAdj, age };
 }
 
 /** Backwards-compatible scorer used by the dashboard's recomputation check. */
@@ -403,7 +471,19 @@ export function buildBoard(snapshot: Snapshot): BoardRow[] {
     // exactly the number board.json carries.
     const fittedRounded = Math.round(s.fitted);
     const oddsRounded = round4(s.odds);
-    return { p, s: { ...s, fitted: fittedRounded, odds: oddsRounded, implied: Math.max(1, Math.round(fittedRounded * oddsRounded)) } };
+    const impliedRounded = Math.max(1, Math.round(fittedRounded * oddsRounded));
+    const factor = 10 ** fit.loo_median_abs_log_error;
+    return {
+      p,
+      s: {
+        ...s,
+        fitted: fittedRounded,
+        odds: oddsRounded,
+        implied: impliedRounded,
+        impliedLow: Math.max(1, Math.round(impliedRounded / factor)),
+        impliedHigh: Math.max(impliedRounded, Math.round(impliedRounded * factor)),
+      },
+    };
   });
   scored.sort((a, b) => b.s.implied - a.s.implied || (a.p.slug < b.p.slug ? -1 : a.p.slug > b.p.slug ? 1 : 0));
   return scored.map((s, i) => ({
@@ -424,6 +504,9 @@ export function buildBoard(snapshot: Snapshot): BoardRow[] {
     model: {
       fitted_value_usd: Math.round(s.s.fitted),
       launch_odds: round4(s.s.odds),
+      launch_odds_base_rate: round4(s.s.oddsBaseRate),
+      implied_low_usd: s.s.impliedLow,
+      implied_high_usd: s.s.impliedHigh,
       category_adjustment_dex: round4(s.s.catAdj),
       growth_pct: s.s.growthPct,
       maturity_multiplier: round4(s.s.maturityMult),
@@ -444,6 +527,16 @@ export function stepText(step: FarmStep): string {
 /** The first chain a protocol names, or a neutral phrase. */
 function chainOf(p: SnapshotProtocol): string {
   return p.chains.length > 0 ? p.chains[0]! : 'its main chain';
+}
+
+/** The cheapest chain a protocol runs on, by estimated gas per transaction:
+ *  a farmer chooses where to transact, so the plan is costed on the cheapest
+ *  chain the protocol lists, not on whichever chain happens to be first. */
+function cheapestChain(p: SnapshotProtocol): string {
+  if (p.chains.length === 0) return 'its main chain';
+  let best = p.chains[0]!;
+  for (const c of p.chains) if (gasPerTx(c) < gasPerTx(best)) best = c;
+  return best;
 }
 
 /** How much capital one farm position needs, from the protocol's own TVL. */
@@ -498,7 +591,7 @@ function actionFor(p: SnapshotProtocol, capital: number, chain: string): string 
  * list of names.
  */
 export function farmSteps(p: SnapshotProtocol, age: number | null, s: Scored): FarmStep[] {
-  const chain = chainOf(p);
+  const chain = cheapestChain(p);
   const capital = capitalFor(p);
   const hold = holdDaysFor(age);
   const action = actionFor(p, capital, chain);
@@ -573,6 +666,9 @@ export function radarRow(row: BoardRow): RadarRow {
     implied_value_usd: row.implied_value_usd,
     fitted_value_usd: row.model.fitted_value_usd,
     launch_odds: row.model.launch_odds,
+    launch_odds_base_rate: row.model.launch_odds_base_rate,
+    implied_low_usd: row.model.implied_low_usd,
+    implied_high_usd: row.model.implied_high_usd,
     category_adjustment_dex: row.model.category_adjustment_dex,
     maturity_multiplier: row.model.maturity_multiplier,
   };

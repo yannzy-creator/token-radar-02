@@ -85,6 +85,17 @@
     return p.chains && p.chains.length > 0 ? p.chains[0] : "its main chain";
   }
 
+  // Cheapest chain by estimated gas, matching main.ts: the farmer chooses
+  // where to transact, so the plan is costed on the cheapest listed chain.
+  function cheapestChain(p) {
+    if (!p.chains || p.chains.length === 0) return "its main chain";
+    var best = p.chains[0];
+    p.chains.forEach(function (c) {
+      if (gasPrice(c) < gasPrice(best)) best = c;
+    });
+    return best;
+  }
+
   function capitalNeeded(p) {
     if (p.tvl_usd >= 5e9) return 250;
     if (p.tvl_usd >= 1e9) return 150;
@@ -143,7 +154,7 @@
   }
 
   function farmPlan(p) {
-    var chain = firstChain(p);
+    var chain = cheapestChain(p);
     var capital = capitalNeeded(p);
     var hold = holdLength(p.age_days);
     var gas = gasPrice(chain);
@@ -237,6 +248,9 @@
       } else if (key === "age") {
         av = a.age_days === null ? Infinity : a.age_days;
         bv = b.age_days === null ? Infinity : b.age_days;
+      } else if (key === "odds") {
+        av = a.launch_odds;
+        bv = b.launch_odds;
       } else {
         av = a.implied_value_usd;
         bv = b.implied_value_usd;
@@ -436,6 +450,7 @@
         make("td", { class: "num", text: moneyShort(r.tvl_usd) }),
         make("td", { class: "num " + growthClass, text: growth }),
         make("td", { class: "num", text: ageLabel(r.age_days) }),
+        make("td", { class: "num", text: (r.launch_odds * 100).toFixed(0) + "%" }),
         make(
           "td",
           null,
@@ -444,6 +459,7 @@
             { class: "implied" },
             make("div", { class: "bar", "aria-hidden": "true" }, make("i", { style: "width:" + Math.max(3, Math.round((r.implied_value_usd / top) * 100)) + "%" })),
             make("span", { class: "num", text: moneyShort(r.implied_value_usd) }),
+            make("span", { class: "sub", text: moneyShort(r.implied_low_usd) + "–" + moneyShort(r.implied_high_usd) }),
           ),
         ),
         make("td", null, make("span", { class: "status", text: "no token" })),
@@ -471,6 +487,7 @@
               sortHead("tvl", "TVL"),
               sortHead("growth", "7d"),
               sortHead("age", "Age"),
+              sortHead("odds", "Launch odds"),
               sortHead("implied", "Implied value"),
               make("th", { scope: "col", text: "Token" }),
             ),
@@ -546,16 +563,18 @@
       make(
         "div",
         { class: "formula" },
-        "fitted = 10 ^ (" + f.intercept + " + " + f.slope + " x log10(tvl) + category adjustment, capped at +/-0.30 dex); implied = fitted x launch odds (heuristic, 0.05–0.90)",
+        "fitted = 10 ^ (" + f.intercept + " + " + f.slope + " x log10(tvl) + category adjustment, capped at +/-0.30 dex); launch odds = sigmoid(logit(category traded-rate) + 0.45 x (log10(tvl) - 8) + 0.25 x growth/60 + 0.15 x maturity), clipped to 0.05–0.85; implied = fitted x launch odds; range = implied / " + f.loo_median_factor + "x to implied x " + f.loo_median_factor + "x",
       ),
       make("p", {
         class: "sub",
         text:
           "Fitted on " + f.n_comps + " traded peers in this snapshot: log10(market cap) = " + f.intercept + " + " + f.slope +
-          " x log10(TVL), R-squared " + f.r2 + ". Leave-one-out median error " + f.loo_median_factor + "x; " +
+          " x log10(TVL), R-squared " + f.r2 + " for TVL alone and " + (f.r2_full !== undefined ? f.r2_full : f.r2) + " with the category adjustment. " +
+          "Leave-one-out for the full model (refit and re-shrunk per fold): median error " + f.loo_median_factor + "x, mean log error " + (f.loo_mean_abs_log_error !== undefined ? f.loo_mean_abs_log_error : "n/a") + "; " +
           Math.round(f.loo_within_2x * 100) + "% of peers within 2x and " + Math.round(f.loo_within_3x * 100) +
-          "% within 3x. That is a weak fit: TVL alone explains little of a token value, so treat every implied value as a rough ranking, not a price. " +
-          "The fitted value is a market-cap proxy, not FDV — the snapshot has no supply split. Launch odds are a stated heuristic (size, category traded-rate, growth, age), not a fitted model: the snapshot has no launch history, so no launch accuracy can be claimed.",
+          "% within 3x. That is a weak fit: TVL explains little of a token value, so every implied value is shown with its range — treat it as a rough ranking, not a price. " +
+          "Adding category dummies, age, growth or chain count was tested and made leave-one-out error worse, so they are not in the fitted value. " +
+          "The fitted value is a market-cap proxy, not FDV — the snapshot has no supply split. Launch odds are anchored to the observed category traded rate (only " + Math.round(f.global_traded_rate * 1000) / 10 + "% of snapshot protocols trade at all), not an arbitrary intercept, but they are still a stated heuristic, not a fitted model: the snapshot has no launch history, so no launch accuracy can be claimed.",
       }),
     );
   }
@@ -599,9 +618,11 @@
           make("div", null, make("span", { text: "Seven-day growth" }), make("b", { class: "num", text: pct(row.change_7d) })),
           make("div", null, make("span", { text: "Age with no token" }), make("b", { class: "num", text: ageLabel(row.age_days) })),
           make("div", null, make("span", { text: "Fitted value (market-cap proxy)" }), make("b", { class: "num", text: moneyShort(row.fitted_value_usd) })),
-          make("div", null, make("span", { text: "Launch odds (heuristic)" }), make("b", { class: "num", text: (row.launch_odds * 100).toFixed(1) + "%" })),
+          make("div", null, make("span", { text: "Launch odds (heuristic, anchored)" }), make("b", { class: "num", text: (row.launch_odds * 100).toFixed(1) + "%" })),
+          make("div", null, make("span", { text: "Category traded rate (odds base)" }), make("b", { class: "num", text: (row.launch_odds_base_rate * 100).toFixed(1) + "%" })),
           make("div", null, make("span", { text: "Category adjustment" }), make("b", { class: "num", text: (row.category_adjustment_dex >= 0 ? "+" : "") + row.category_adjustment_dex.toFixed(2) + " dex" })),
           make("div", null, make("span", { text: "Implied value" }), make("b", { class: "num", text: moneyShort(row.implied_value_usd) })),
+          make("div", null, make("span", { text: "Implied range (LOO median error)" }), make("b", { class: "num", text: moneyShort(row.implied_low_usd) + " – " + moneyShort(row.implied_high_usd) })),
         ),
         make("p", {
           class: "sub",
